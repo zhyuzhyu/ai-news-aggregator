@@ -1,0 +1,21 @@
+# 凭据
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 运行态数据（历史/日志/浏览器缓存）
+data/
+output/
+.playwright-cli/
+
+# 第三方克隆：scripts/setup_last30days.sh 会按固定 revision 重新拉取
+vendor/
+
+# 备份与杂物
+*.bak-*
+*.log
+.DS_Store
+

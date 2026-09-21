@@ -1,0 +1,247 @@
+defaults:
+  keep_days: 7
+  per_source_limit: 30
+  request_policy:
+    timeout_seconds: 12
+    request_interval_seconds: 0
+    fallback_delay_seconds: 0
+    retry_429_seconds:
+  fetch_content: false
+  llm_summary: true
+  llm_translate: false
+
+sources:
+  - id: hn-ai
+    name: Hacker News AI
+    type: rss
+    url: "https://hnrss.org/newest?q=AI"
+    enabled: true
+    weight: 1.1
+    tags: ["hn", "ai"]
+
+  - id: hn-best
+    name: Hacker News Best
+    type: rss
+    url: "https://hnrss.org/best"
+    enabled: true
+    weight: 0.8
+    tags: ["hn"]
+
+  - id: hn-frontpage
+    name: Hacker News Front Page
+    type: rss
+    url: "https://hnrss.org/frontpage"
+    enabled: true
+    weight: 0.9
+    tags: ["hn"]
+
+  - id: hn-show
+    name: Hacker News Show HN
+    type: rss
+    url: "https://hnrss.org/show"
+    enabled: true
+    weight: 0.9
+    tags: ["hn", "show-hn"]
+
+  - id: hn-active-ai
+    name: Hacker News Active AI
+    type: rss
+    url: "https://hnrss.org/active?q=AI"
+    enabled: true
+    required: false
+    weight: 1.0
+    tags: ["hn", "ai"]
+
+  - id: hn-model-watch
+    name: Hacker News Model Watch
+    type: hackernews_search
+    url: "https://hn.algolia.com/api/v1/search"
+    enabled: true
+    required: false
+    weight: 1.4
+    tags: ["hn", "community", "model-watch"]
+    search_lookback_days: 7
+    per_query_limit: 30
+    per_source_limit: 40
+    queries:
+      - Kimi
+      - Moonshot
+      - Qwen
+      - DeepSeek
+      - GLM
+      - MiniMax
+      - Mistral
+      - Llama
+      - Gemini
+      - Claude
+      - OpenAI
+
+  - id: github-trending-python
+    name: GitHub Trending Python
+    type: github_trending
+    url: "https://github.com/trending/python?since=daily"
+    enabled: true
+    weight: 1.2
+    tags: ["github", "python"]
+
+  - id: github-trending-all
+    name: GitHub Trending
+    type: github_trending
+    url: "https://github.com/trending?since=daily"
+    enabled: true
+    weight: 1.0
+    tags: ["github"]
+
+  - id: openai-news
+    name: OpenAI News
+    type: rss
+    url: "https://openai.com/news/rss.xml"
+    enabled: true
+    weight: 1.5
+    tags: ["official", "openai"]
+
+  - id: anthropic-news
+    name: Anthropic News
+    type: webpage
+    url: "https://www.anthropic.com/news"
+    enabled: true
+    weight: 1.5
+    tags: ["official", "anthropic"]
+    selectors:
+      item: "a[href*='/news/']"
+
+  - id: arxiv-ai-papers
+    name: arXiv AI Papers
+    type: rss
+    url: "https://rss.arxiv.org/rss/cs.AI"
+    enabled: false
+    required: false
+    weight: 1.3
+    tags: ["paper", "arxiv", "ai"]
+    urls:
+      - "https://rss.arxiv.org/rss/cs.AI"
+      - "https://rss.arxiv.org/rss/cs.LG"
+      - "https://rss.arxiv.org/rss/cs.CL"
+      - "https://rss.arxiv.org/rss/cs.CV"
+      - "https://rss.arxiv.org/rss/stat.ML"
+    request_policy:
+      timeout_seconds: 45
+      request_interval_seconds: 3
+      fallback_delay_seconds: 3
+      retry_429_seconds: 10
+    per_source_limit: 20
+    disabled_reason: "Disabled for the daily digest; papers are reserved for a future research-focused workflow."
+
+  - id: last30days-community
+    name: Last30Days Community
+    type: last30days_community
+    url: "https://github.com/mvanhorn/last30days-skill"
+    enabled: true
+    required: false
+    weight: 1.2
+    tags: ["community", "last30days"]
+    lookback_days: 3
+    per_source_limit: 40
+    timeout_seconds: 240
+    sources: ["reddit", "digg", "techmeme"]
+    queries:
+      - label: "model-releases"
+        search_query: "AI model launches OpenAI Anthropic Gemini Llama Mistral"
+        ranking_query: "important AI model launches and major model updates"
+        sources: ["reddit", "digg", "techmeme"]
+        weight: 1.3
+      - label: "china-models"
+        search_query: "Kimi Moonshot Qwen DeepSeek GLM MiniMax AI model"
+        ranking_query: "important Chinese AI model launches and community discussion"
+        sources: ["reddit", "digg", "techmeme"]
+        weight: 1.3
+      - label: "agents-tools"
+        search_query: "AI coding agents developer tools open source"
+        ranking_query: "important AI agents, coding tools, and open-source developer releases"
+        sources: ["reddit", "digg", "techmeme"]
+        weight: 1.0
+      - label: "industry-policy"
+        search_query: "AI industry policy security chips infrastructure"
+        ranking_query: "major AI policy, security, chips, infrastructure, and business developments"
+        sources: ["reddit", "digg", "techmeme"]
+        weight: 1.0
+
+  - id: huggingface-papers
+    name: Hugging Face Daily Papers
+    type: webpage
+    url: "https://huggingface.co/papers"
+    enabled: false
+    weight: 1.3
+    tags: ["paper", "huggingface"]
+    selectors:
+      item: "a[href^='/papers/']"
+
+  - id: jiqizhixin
+    name: 机器之心
+    type: rss
+    url: "https://jiqizhixin.com/rss"
+    enabled: false
+    weight: 1.1
+    tags: ["cn", "media"]
+    disabled_reason: "The bare domain is reachable, but /rss redirects to www.jiqizhixin.com, which currently resolves to loopback."
+
+  - id: qbitai
+    name: 量子位
+    type: webpage
+    url: "https://qbitai.com/"
+    enabled: false
+    weight: 1.1
+    tags: ["cn", "media"]
+    disabled_reason: "The bare domain resolves, but currently returns a placeholder page; www.qbitai.com resolves to loopback."
+    selectors:
+      item: "a[href*='/20']"
+
+  - id: xinzhiyuan
+    name: 新智元
+    type: wordpress_rest
+    url: "https://aiera.com.cn/wp-json/wp/v2/posts"
+    enabled: false
+    weight: 1.1
+    tags: ["cn", "media"]
+    per_source_limit: 20
+    disabled_reason: "Temporary: aiera.com.cn TLS certificate expired on 2026-07-09, and proxy/direct cannot fix certificate validation."
+
+  - id: infoq-ai
+    name: InfoQ AI
+    type: rss
+    url: "https://feed.infoq.com/ai-ml-data-eng"
+    enabled: true
+    weight: 1.0
+    tags: ["cn", "media", "ai"]
+
+  - id: rsshub-github-trending
+    name: RSSHub GitHub Trending
+    type: rss
+    url: "${RSSHUB_BASE_URL}/github/trending/daily/any"
+    enabled: true
+    weight: 1.0
+    tags: ["rsshub", "github"]
+
+  - id: rsshub-telegram-ai-news
+    name: RSSHub Telegram AI News
+    type: rss
+    url: "${RSSHUB_BASE_URL}/telegram/channel/${TELEGRAM_AI_CHANNEL}"
+    enabled: true
+    weight: 0.8
+    tags: ["rsshub", "telegram", "ai"]
+
+  - id: rssbridge-telegram-ai-news
+    name: RSS-Bridge Telegram AI News
+    type: rss
+    url: "${RSSBRIDGE_BASE_URL}/?action=display&bridge=Telegram&username=${TELEGRAM_AI_CHANNEL}&format=Atom"
+    enabled: true
+    weight: 0.8
+    tags: ["rss-bridge", "telegram", "ai"]
+
+  - id: telegram-example-readonly
+    name: Telegram Example Readonly
+    type: telegram_public
+    url: "https://t.me/s/example"
+    enabled: false
+    weight: 0.7
+    tags: ["telegram"]

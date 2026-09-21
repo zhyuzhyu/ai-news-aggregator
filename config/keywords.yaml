@@ -1,0 +1,38 @@
+include:
+  - ai
+  - artificial intelligence
+  - llm
+  - model
+  - agent
+  - openai
+  - anthropic
+  - claude
+  - gemini
+  - deepseek
+  - kimi
+  - moonshot
+  - qwen
+  - llama
+  - inference
+  - benchmark
+  - github
+  - open source
+  - arxiv
+  - transformer
+  - multimodal
+  - robot
+  - reasoning
+  - codex
+  - cursor
+  - 人工智能
+  - 大模型
+  - 模型
+  - 智能体
+  - 推理
+  - 开源
+  - 机器人
+
+exclude:
+  - crypto price
+  - coupon
+  - giveaway
