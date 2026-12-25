@@ -234,10 +234,8 @@ OPENAI_MODEL=your-model-name
 
 任何兼容 OpenAI Chat Completions 接口的服务都可以使用：按服务商文档填写 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和 `OPENAI_MODEL` 即可切换 LLM。
 
-
-
 不配置 `OPENAI_API_KEY` 时仍可单独抓取，但默认日报刷新不会生成未翻译、未评估的 Top10。
-如果本机 `~/.codex/auth.json` 里已有 `OPENAI_API_KEY`，程序会自动读取；`~/.codex/config.toml` 里的当前 provider `base_url` 和 `model` 也会自动读取。
+如果本机通过 Codex 配置管理密钥，程序也会尝试读取 `~/.codex/auth.json` 与 `~/.codex/config.toml` 中的 provider 配置。
 
 只验证采集流程时可以显式跳过新的 LLM 评估；渲染只会使用数据库里已经评估合格的候选：
 
