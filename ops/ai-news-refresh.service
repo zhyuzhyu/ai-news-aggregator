@@ -1,0 +1,27 @@
+[Unit]
+Description=Fetch, summarize and publish the AI News daily report
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/ai-news-aggregator/deepseek.env
+
+[Service]
+Type=oneshot
+User=ai-news
+Group=ai-news
+WorkingDirectory=/opt/ai-news-aggregator
+Environment=NEWS_DATA_DIR=/var/lib/ai-news-aggregator/data
+Environment=NEWS_PUBLIC_DIR=/var/lib/ai-news-aggregator/public
+Environment=OPENAI_BASE_URL=https://api.deepseek.com
+Environment=OPENAI_MODEL=deepseek-v4-flash
+Environment=OPENAI_TIMEOUT_SECONDS=60
+Environment=TZ=Asia/Shanghai
+EnvironmentFile=-/etc/ai-news-aggregator/sources.env
+EnvironmentFile=/etc/ai-news-aggregator/deepseek.env
+ExecStart=/usr/bin/bash /opt/ai-news-aggregator/ops/daily_refresh_linux.sh
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/ai-news-aggregator/data /var/lib/ai-news-aggregator/public
+UMask=0077
