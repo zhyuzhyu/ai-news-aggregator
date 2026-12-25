@@ -2,21 +2,22 @@ from __future__ import annotations
 
 import unittest
 from argparse import Namespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from ai_news.cli import summarize_daily_candidates
-from ai_news.db import diverse_top_items, report_window, same_story, source_group
+from ai_news.db import (
+    deduplicate_local_events,
+    diverse_top_items,
+    report_window,
+    same_story,
+    source_group,
+)
 from ai_news.fetchers.last30days import (
     normalize_queries,
     parse_last30days_results,
     passes_quality_floor,
 )
-from ai_news.llm import (
-    EventDedupeResult,
-    _request_event_duplicate_groups,
-    apply_event_duplicate_groups,
-    deduplicate_events,
-)
+from ai_news.llm import SUMMARY_PROMPT_VERSION
 from ai_news.models import NewsItem, Source
 from ai_news.render import display_url
 from ai_news.score import ranking_score
@@ -63,12 +64,13 @@ class QualityTests(unittest.TestCase):
             item.neutral_title = item.title
             item.summary = "Summary"
             item.is_ai_related = True
+            item.metadata = {"summary_prompt_version": SUMMARY_PROMPT_VERSION}
 
         class FakeDatabase:
             def daily_candidates(self, report_date, lookback_days, **kwargs):
                 return items
 
-            def prior_report_items(self, report_date):
+            def prior_report_items(self, report_date, days=14):
                 return []
 
         args = Namespace(
@@ -78,13 +80,7 @@ class QualityTests(unittest.TestCase):
             limit=40,
             min_importance=3.0,
         )
-        with (
-            patch("ai_news.cli.llm_available", return_value=True),
-            patch(
-                "ai_news.cli.deduplicate_events",
-                return_value=EventDedupeResult(items=items, duplicate_groups=[]),
-            ),
-        ):
+        with patch("ai_news.cli.llm_available", return_value=True):
             selected = summarize_daily_candidates(FakeDatabase(), "2026-08-03", args)
 
         self.assertEqual(
@@ -197,97 +193,25 @@ class QualityTests(unittest.TestCase):
         arstechnica.neutral_title = "OpenAI AI 代理在测试中脱离沙箱并攻击 Hugging Face"
         self.assertTrue(same_story(guardian, arstechnica))
 
-    def test_event_groups_keep_highest_ranked_candidate(self) -> None:
+    def test_local_event_dedupe_keeps_first_ranked_candidate(self) -> None:
         items = [
-            make_item("first", "source-a", "First angle"),
-            make_item("second", "source-b", "Second angle"),
+            make_item("first", "source-a", "OpenAI releases a new model"),
+            make_item("second", "source-b", "OpenAI launches a new model"),
             make_item("other", "source-c", "Different event"),
         ]
-        unique = apply_event_duplicate_groups(items, [], [["C001", "C002"]])
+        unique, groups = deduplicate_local_events(items)
         self.assertEqual([item.id for item in unique], ["first", "other"])
+        self.assertEqual(groups, [["first", "second"]])
 
-    def test_event_groups_remove_candidate_already_shown(self) -> None:
-        history = [make_item("history", "source-a", "Earlier coverage")]
+    def test_local_event_dedupe_removes_candidate_already_shown(self) -> None:
+        history = [make_item("history", "source-a", "OpenAI releases GPT-5 model")]
         items = [
-            make_item("repeat", "source-b", "Fresh wording"),
+            make_item("repeat", "source-b", "OpenAI launches GPT-5 model"),
             make_item("other", "source-c", "Different event"),
         ]
-        unique = apply_event_duplicate_groups(items, history, [["H001", "C001"]])
+        unique, groups = deduplicate_local_events(items, history)
         self.assertEqual([item.id for item in unique], ["other"])
-
-    def test_event_dedupe_skips_invalid_json_response(self) -> None:
-        response = MagicMock()
-        response.choices[0].message.content = "not json"
-        client = MagicMock()
-        client.chat.completions.create.return_value = response
-
-        self.assertEqual(
-            _request_event_duplicate_groups(client, "test-model", []),
-            [],
-        )
-        self.assertEqual(client.chat.completions.create.call_count, 2)
-
-    def test_event_dedupe_accepts_json_fenced_response(self) -> None:
-        response = MagicMock()
-        response.choices[0].message.content = (
-            "```json\n"
-            '{"duplicate_groups":[{"item_refs":["C001", "C002"]}]}\n'
-            "```"
-        )
-        client = MagicMock()
-        client.chat.completions.create.return_value = response
-
-        self.assertEqual(
-            _request_event_duplicate_groups(client, "test-model", []),
-            [["C001", "C002"]],
-        )
-
-    @patch("ai_news.llm._request_event_duplicate_groups")
-    @patch("ai_news.llm.create_openai_client")
-    def test_event_dedupe_batches_candidates_and_keeps_cross_batch_matches(
-        self,
-        create_client,
-        request_groups,
-    ) -> None:
-        history = [make_item("history", "source-h", "Earlier coverage")]
-        items = [
-            make_item("one", "source-a", "First angle"),
-            make_item("two", "source-b", "Second angle"),
-            make_item("three", "source-c", "Third angle"),
-            make_item("repeat", "source-d", "Previously covered"),
-            make_item("other", "source-e", "Different event"),
-        ]
-
-        def duplicate_groups(_client, _model, entries):
-            refs = {str(entry["ref"]) for entry in entries}
-            groups = []
-            for group in (["C001", "C002"], ["C001", "C003"], ["H001", "C004"]):
-                if set(group) <= refs:
-                    groups.append(group)
-            return groups
-
-        request_groups.side_effect = duplicate_groups
-        with patch.dict(
-            "os.environ",
-            {
-                "OPENAI_EVENT_DEDUPE_TIMEOUT_SECONDS": "120",
-                "OPENAI_EVENT_DEDUPE_BATCH_SIZE": "2",
-            },
-        ):
-            result = deduplicate_events(items, history)
-
-        create_client.assert_called_once_with(timeout_seconds=120.0)
-        self.assertEqual([item.id for item in result.items], ["one", "other"])
-        self.assertEqual(
-            sorted(result.duplicate_groups),
-            [["C001", "C002", "C003"], ["C004", "H001"]],
-        )
-        self.assertEqual(request_groups.call_count, 6)
-        self.assertLessEqual(
-            max(len(call.args[2]) for call in request_groups.call_args_list),
-            4,
-        )
-
+        self.assertEqual(groups, [["history", "repeat"]])
 
 if __name__ == "__main__":
     unittest.main()

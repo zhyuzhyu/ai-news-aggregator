@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="/path/to/ai-news-aggregator"
-UV_BIN="${UV_BIN:-/opt/homebrew/bin/uv}"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UV_BIN="${UV_BIN:-uv}"
 LOCK_DIR="$PROJECT_DIR/data/daily-refresh.lock"
 STAMP_FILE="$PROJECT_DIR/data/daily-refresh-success.date"
 MAX_ATTEMPTS="${NEWS_REFRESH_MAX_ATTEMPTS:-4}"

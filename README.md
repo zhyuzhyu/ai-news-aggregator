@@ -20,6 +20,8 @@ http://127.0.0.1:8787/
 
 首页和每个日期页顶部都有最近 7 天日期按钮，可以直接在不同日报之间跳转。
 
+站点提供最近 7 天全文搜索：首页、日期页和收藏页的搜索框会进入 `search.html`，匹配文章标题、摘要、来源和标签；多个关键词用空格分隔，全部命中的文章才会显示。
+
 每条新闻右上角都有“☆ 收藏”按钮。收藏记录保存在本地 SQLite 的 `favorites` 表中，不受浏览器切换或普通 7 天内容清理影响；新闻条目超过 7 天后仍会保留在“我的收藏”页面。点击“★ 已收藏”可以取消收藏，取消后该条目恢复正常清理规则。
 
 站点内可直接访问：
@@ -28,7 +30,7 @@ http://127.0.0.1:8787/
 http://127.0.0.1:8787/favorites.html
 ```
 
-首次运行可以先自动写入本机 Codex LLM 配置和可探测到的代理：
+首次运行可先运行以下命令生成 `.env`（会尝试读取本机已有的 LLM 配置和代理）：
 
 ```bash
 uv run ai-news setup-env
@@ -82,48 +84,23 @@ NEWS_ANALYSIS_MAX_ATTEMPTS=4
 
 ## 定时运行
 
-当前本地程序本身不会后台轮询；只有执行 `refresh` 时才会采集。
+可以使用 cron、systemd 或 macOS `launchd` 定时运行。项目提供以下模板：
 
-已配置 macOS `launchd`：每个工作日 09:40（Asia/Shanghai）在 `/path/to/ai-news-aggregator` 运行：
+- macOS：`config/com.example.ai-news.daily-refresh.plist`。把其中的 `/path/to/ai-news-aggregator` 调整为实际路径，复制到 `~/Library/LaunchAgents/` 后执行 `launchctl load`。
+- Linux：`ops/ai-news-refresh.service`、`ops/ai-news-refresh.timer`、`ops/ai-news-web.service` 和 `ops/ai-news-web.socket`（按实际路径、用户和环境文件调整）。
 
-```bash
-scripts/daily_refresh.sh
-```
-
-脚本把流程拆成两个独立阶段：
+默认工作日 09:40（Asia/Shanghai）运行刷新脚本。流程拆成两个独立阶段：
 
 1. `ai-news fetch --fail-on-source-error`：每个来源成功后立即缓存，失败时只重试失败来源。
-2. `ai-news render --summarize-selected`：只读取 SQLite 缓存做摘要、本地去重、筛选和渲染；单条模型响应为空或 JSON 非法时先在代码内有限重试，仍失败则跳过该条并继续使用其他合格候选。分析失败只重试分析发布阶段，已完成摘要不会重复请求。
+2. `ai-news render --summarize-selected`：只读取 SQLite 缓存做摘要、本地去重、筛选和渲染；分析失败时只重试分析和发布阶段。
 
-标记为非必需的来源失败时不会阻断发布；必需来源抓取失败会单独重试。分析阶段默认按 5、10、20 分钟指数退避重试，最多执行 4 次。所有阶段成功后才写入当天成功标记，然后确认本地静态服务已启动。
+标记为非必需的来源失败时不会阻断发布；必需来源抓取失败会单独重试。失败时按指数退避重试，最多执行 4 次。所有阶段成功后才写入当天成功标记。
 
-脚本会写入 `data/daily-refresh-success.date` 作为当天成功标记。launchd 设置了 `RunAtLoad`，如果 09:30 时机器没开或用户没登录，之后登录/加载时会补跑；当天已经成功时不会重复采集。实际刷新成功后会发送 macOS 本地通知。
-
-日志写入：
+日志默认写入：
 
 ```text
 data/daily-refresh.log
 ```
-
-launchd 配置安装在：
-
-```text
-~/Library/LaunchAgents/com.example.ai-news.daily-refresh.plist
-```
-
-项目内保留一份模板：
-
-```text
-config/com.example.ai-news.daily-refresh.plist
-```
-
-查看 launchd 状态：
-
-```bash
-launchctl print gui/$(id -u)/com.example.ai-news.daily-refresh
-```
-
-Codex App automation 已改为工作日 09:55 巡检日志和页面，不负责执行刷新；Codex App 关闭时不影响 09:40 的 launchd 刷新。
 
 手动触发同一流程：
 
@@ -242,3 +219,7 @@ OPENAI_MODEL=your-model-name
 ```bash
 uv run ai-news refresh --no-summarize
 ```
+
+## License
+
+本项目采用 MIT License，详见 [LICENSE](LICENSE)。
