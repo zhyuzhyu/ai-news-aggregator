@@ -5,7 +5,9 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from .config import (
@@ -22,13 +24,22 @@ from .config import (
     proxy_url,
     public_dir,
     lookback_days,
+    report_history_days,
+    semantic_dedupe_days,
 )
-from .db import Database, diverse_top_items
+from .db import Database, deduplicate_local_events, diverse_top_items
 from .fetchers.registry import fetch_source
-from .llm import deduplicate_events, llm_available, summarize_item
+from .llm import SUMMARY_PROMPT_VERSION, llm_available, summarize_item
 from .models import NewsItem
+from .quality import (
+    ContentReview,
+    review_article_content,
+    review_github_repository,
+    should_fetch_github_readme,
+    should_verify_content,
+)
 from .render import render_site
-from .score import score_item
+from .score import daily_rank_key, score_item
 
 
 def log(message: str) -> None:
@@ -53,24 +64,45 @@ def command_fetch(args: argparse.Namespace) -> None:
     keywords = load_keywords()
     db = database()
     db.upsert_sources(sources)
-    all_items: list[NewsItem] = []
     errors: dict[str, str] = {}
+    inserted = 0
+    updated = 0
+    max_attempts = max(1, int(getattr(args, "max_attempts", 1) or 1))
+    retry_delay = max(0.0, float(getattr(args, "retry_delay_seconds", 0) or 0))
+    pending = list(sources)
     try:
-        for source in sources:
-            try:
-                items = fetch_source(source, defaults)
-                items = [
-                    score_item(item, source, keywords.get("include", []), keywords.get("exclude", []))
-                    for item in items
-                ]
-                all_items.extend(items)
-                log(f"fetched {len(items):>3} items from {source.id}")
-            except Exception as exc:
-                errors[source.id] = f"{type(exc).__name__}: {exc}"
-                log(f"failed {source.id}: {errors[source.id]}")
-                if args.verbose:
-                    traceback.print_exc()
-        inserted, updated = db.upsert_items(all_items)
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                log(f"-- fetch retry {attempt}/{max_attempts} for {len(pending)} source(s) --")
+            failed = []
+            for source in pending:
+                try:
+                    items = fetch_source(source, defaults)
+                    items = [
+                        score_item(item, source, keywords.get("include", []), keywords.get("exclude", []))
+                        for item in items
+                    ]
+                    source_inserted, source_updated = db.upsert_items(items)
+                    inserted += source_inserted
+                    updated += source_updated
+                    errors.pop(source.id, None)
+                    log(
+                        f"fetched {len(items):>3} items from {source.id}; "
+                        f"cached {source_inserted} new, {source_updated} updated"
+                    )
+                except Exception as exc:
+                    errors[source.id] = f"{type(exc).__name__}: {exc}"
+                    failed.append(source)
+                    log(f"failed {source.id}: {errors[source.id]}")
+                    if args.verbose:
+                        traceback.print_exc()
+            pending = failed
+            if not pending or attempt == max_attempts:
+                break
+            delay_seconds = retry_delay * (2 ** (attempt - 1))
+            if delay_seconds:
+                log(f"fetch retry in {delay_seconds:.0f}s")
+                time.sleep(delay_seconds)
         log(f"stored {inserted} candidate items, updated {updated}; errors={len(errors)}")
         required_errors = [source.id for source in sources if source.required and source.id in errors]
         if required_errors and getattr(args, "fail_on_source_error", False):
@@ -97,6 +129,7 @@ def needs_llm_summary(item: NewsItem) -> bool:
         or not item.neutral_title
         or item.importance is None
         or item.is_ai_related is None
+        or item.metadata.get("summary_prompt_version") != SUMMARY_PROMPT_VERSION
     )
 
 
@@ -109,10 +142,34 @@ def merge_tags(existing: list[str], incoming: list[str]) -> list[str]:
 
 
 def summarize_items(db: Database, items: list[NewsItem], args: argparse.Namespace) -> int:
+    if not items:
+        return 0
+
+    try:
+        configured_workers = int(os.getenv("OPENAI_SUMMARY_WORKERS") or "3")
+    except ValueError:
+        configured_workers = 3
+    workers = max(1, min(configured_workers, 8, len(items)))
+    log(f"summarizing {len(items)} items with {workers} parallel worker(s)")
+
     summarized = 0
-    for item in items:
-        try:
-            result = summarize_item(item)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(summarize_item, item): item for item in items}
+        for future in as_completed(futures):
+            item = futures[future]
+            try:
+                result = future.result()
+            except Exception as exc:
+                log(f"failed summary {item.id}: {type(exc).__name__}: {exc}")
+                if getattr(args, "verbose", False):
+                    traceback.print_exc()
+                if getattr(args, "stop_on_summary_error", False):
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+                continue
+
+            # Keep database writes on this thread; the SQLite connection is not shared.
             db.update_summary(
                 item.id,
                 result.summary,
@@ -120,20 +177,16 @@ def summarize_items(db: Database, items: list[NewsItem], args: argparse.Namespac
                 result.importance,
                 result.tags,
                 result.is_ai_related,
+                summary_prompt_version=SUMMARY_PROMPT_VERSION,
             )
             item.summary = result.summary
             item.neutral_title = result.neutral_title
             item.importance = result.importance
             item.is_ai_related = result.is_ai_related
             item.tags = merge_tags(item.tags, result.tags)
+            item.metadata = {**item.metadata, "summary_prompt_version": SUMMARY_PROMPT_VERSION}
             summarized += 1
             log(f"summarized {item.id} {item.title[:72]}")
-        except Exception as exc:
-            log(f"failed summary {item.id}: {type(exc).__name__}: {exc}")
-            if args.verbose:
-                traceback.print_exc()
-            if getattr(args, "stop_on_summary_error", False):
-                raise
     return summarized
 
 
@@ -150,6 +203,41 @@ def summarize_selected_items(db: Database, items: list[NewsItem], args: argparse
         raise RuntimeError(f"{len(remaining)} selected daily items are still missing LLM evaluation")
 
 
+def review_selected_content(db: Database, items: list[NewsItem]) -> list[NewsItem]:
+    pending = [
+        item
+        for item in items
+        if should_verify_content(item) or should_fetch_github_readme(item)
+    ]
+    if not pending:
+        return items
+
+    def review(item: NewsItem) -> tuple[NewsItem, ContentReview]:
+        if should_fetch_github_readme(item):
+            return item, review_github_repository(item)
+        return item, review_article_content(item)
+
+    with ThreadPoolExecutor(max_workers=min(6, len(pending))) as executor:
+        reviewed = list(executor.map(review, pending))
+
+    decisions = {item.id: result for item, result in reviewed}
+    for item, result in reviewed:
+        metadata = dict(item.metadata)
+        metadata["content_status"] = "accepted" if result.allowed else "rejected"
+        metadata["content_reason"] = result.reason
+        if result.reason == "github_readme":
+            metadata["content_source"] = "github_readme"
+        if result.status_code is not None:
+            metadata["content_http_status"] = result.status_code
+        item.metadata = metadata
+        if result.content_text:
+            item.content_text = result.content_text
+        db.update_content_review(item.id, result.content_text, metadata)
+        if not result.allowed:
+            log(f"rejected low-information link {item.id}: {result.reason} {item.url}")
+    return [item for item in items if decisions.get(item.id, ContentReview(True, "not_required")).allowed]
+
+
 def summarize_daily_candidates(
     db: Database,
     report_date: str,
@@ -162,47 +250,52 @@ def summarize_daily_candidates(
     min_importance = float(getattr(args, "min_importance", minimum_importance()))
 
     while True:
-        candidates = db.daily_candidates(report_date, args.lookback_days)
+        history_days = report_history_days()
+        candidates = db.daily_candidates(
+            report_date,
+            args.lookback_days,
+            history_days=history_days,
+            semantic_dedupe_days=semantic_dedupe_days(),
+        )
         ready = db.daily_candidates(
             report_date,
             args.lookback_days,
             evaluated_only=True,
             min_importance=min_importance,
+            history_days=history_days,
+            semantic_dedupe_days=semantic_dedupe_days(),
         )
         selected: list[NewsItem] = []
         if ready:
             pool_size = max(args.top_n * 8, batch_size)
-            event_result = deduplicate_events(
+            deduped_items, duplicate_groups = deduplicate_local_events(
                 ready[:pool_size],
-                db.prior_report_items(report_date),
+                db.prior_report_items(report_date, days=semantic_dedupe_days()),
             )
             selected = diverse_top_items(
-                event_result.items,
+                deduped_items,
                 args.top_n,
                 args.max_per_source,
             )
-            removed = len(ready[:pool_size]) - len(event_result.items)
+            removed = len(ready[:pool_size]) - len(deduped_items)
             log(
-                f"event dedupe kept {len(event_result.items)}/{len(ready[:pool_size])} "
+                f"local event dedupe kept {len(deduped_items)}/{len(ready[:pool_size])} "
                 f"candidates for {report_date}; removed={removed}, "
-                f"groups={len(event_result.duplicate_groups)}"
+                f"groups={len(duplicate_groups)}"
             )
+            before_review = len(selected)
+            selected = review_selected_content(db, selected)
             if len(selected) >= args.top_n:
                 return selected[: args.top_n]
+            if len(selected) < before_review:
+                continue
 
         missing = [
             item
             for item in candidates
             if item.id not in attempted and needs_llm_summary(item)
         ]
-        missing.sort(
-            key=lambda item: (
-                "official" in item.tags,
-                item.score,
-                item.published_at or item.fetched_at,
-            ),
-            reverse=True,
-        )
+        missing.sort(key=daily_rank_key, reverse=True)
         if not missing:
             if selected:
                 log(
@@ -217,6 +310,10 @@ def summarize_daily_candidates(
             )
         batch = missing[:batch_size]
         attempted.update(item.id for item in batch)
+        batch = review_selected_content(db, batch)
+        if not batch:
+            log(f"all {len(missing[:batch_size])} candidates were rejected as low-information")
+            continue
         count = summarize_items(db, batch, args)
         log(f"summarized {count} candidates for {report_date}")
 
@@ -251,6 +348,8 @@ def command_render(args: argparse.Namespace) -> None:
                             max_per_source=args.max_per_source,
                             replace=replace,
                             min_importance=float(getattr(args, "min_importance", minimum_importance())),
+                            history_days=report_history_days(),
+                            semantic_dedupe_days=semantic_dedupe_days(),
                         )
                 else:
                     day_items = existing[: args.top_n]
@@ -261,7 +360,15 @@ def command_render(args: argparse.Namespace) -> None:
         else:
             items = db.recent_items(days=args.days)[: args.top_n]
             daily_pages = None
-        render_site(items, public_dir(), args.days, report_date=report_date, daily_pages=daily_pages)
+        render_site(
+            items,
+            public_dir(),
+            args.days,
+            report_date=report_date,
+            daily_pages=daily_pages,
+            favorite_ids=db.favorite_ids(),
+            favorites=db.favorite_items(),
+        )
         log(f"rendered {len(items)} items to {public_dir() / 'index.html'}")
     finally:
         db.close()
@@ -270,7 +377,7 @@ def command_render(args: argparse.Namespace) -> None:
 def command_prune(args: argparse.Namespace) -> None:
     db = database()
     try:
-        deleted = db.prune(args.days)
+        deleted = db.prune(args.days, report_history_days=report_history_days())
         prune_html(public_dir(), args.days)
         log(f"pruned {deleted} database items older than {args.days} days")
     finally:
@@ -309,15 +416,15 @@ def command_setup_env(args: argparse.Namespace) -> None:
         "NEWS_PUBLIC_DIR": "./public",
         "NEWS_KEEP_DAYS": str(keep_days()),
         "NEWS_LOOKBACK_DAYS": str(lookback_days()),
+        "NEWS_REPORT_HISTORY_DAYS": str(report_history_days()),
+        "NEWS_SEMANTIC_DEDUPE_DAYS": str(semantic_dedupe_days()),
         "NEWS_DAILY_TOP_N": str(daily_top_n()),
         "NEWS_MIN_IMPORTANCE": str(minimum_importance()),
         "OPENAI_TIMEOUT_SECONDS": os.getenv("OPENAI_TIMEOUT_SECONDS") or "35",
-        "OPENAI_EVENT_DEDUPE_TIMEOUT_SECONDS": (
-            os.getenv("OPENAI_EVENT_DEDUPE_TIMEOUT_SECONDS") or "120"
-        ),
-        "OPENAI_EVENT_DEDUPE_BATCH_SIZE": (
-            os.getenv("OPENAI_EVENT_DEDUPE_BATCH_SIZE") or "30"
-        ),
+        "OPENAI_SUMMARY_JSON_ATTEMPTS": os.getenv("OPENAI_SUMMARY_JSON_ATTEMPTS") or "2",
+        "NEWS_FETCH_MAX_ATTEMPTS": os.getenv("NEWS_FETCH_MAX_ATTEMPTS") or "3",
+        "NEWS_FETCH_RETRY_DELAY_SECONDS": os.getenv("NEWS_FETCH_RETRY_DELAY_SECONDS") or "15",
+        "NEWS_ANALYSIS_MAX_ATTEMPTS": os.getenv("NEWS_ANALYSIS_MAX_ATTEMPTS") or "4",
     }
     lines: list[str] = []
     seen: set[str] = set()
@@ -348,7 +455,7 @@ def command_sources(args: argparse.Namespace) -> None:
     if args.status:
         statuses = [item for item in statuses if item["status"] == args.status]
     for item in statuses:
-        line = f"{item['status']:<8} {item['id']:<28} {item['name']} ({item['type']})"
+        line = f"P{item['priority']} {item['status']:<8} {item['id']:<28} {item['name']} ({item['type']})"
         if item["reason"]:
             line += f" - {item['reason']}"
         if args.urls:
@@ -386,9 +493,10 @@ def command_serve(args: argparse.Namespace) -> None:
                 [
                     sys.executable,
                     "-m",
-                    "http.server",
+                    "ai_news.server",
+                    "--port",
                     str(port),
-                    "--bind",
+                    "--host",
                     host,
                     "--directory",
                     str(root),
@@ -407,9 +515,10 @@ def command_serve(args: argparse.Namespace) -> None:
         [
             sys.executable,
             "-m",
-            "http.server",
+            "ai_news.server",
+            "--port",
             str(port),
-            "--bind",
+            "--host",
             host,
             "--directory",
             str(root),
@@ -444,6 +553,8 @@ def build_parser() -> argparse.ArgumentParser:
     fetch = sub.add_parser("fetch")
     fetch.add_argument("--fail-on-source-error", action="store_true")
     fetch.add_argument("--source", action="append", help="fetch only the selected source id")
+    fetch.add_argument("--max-attempts", type=int, default=1, help="retry only failed sources")
+    fetch.add_argument("--retry-delay-seconds", type=float, default=0.0)
     fetch.set_defaults(func=command_fetch)
 
     summarize = sub.add_parser("summarize")
@@ -461,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument("--summarize-selected", action="store_true")
     render.add_argument("--limit", type=int, default=40, help="LLM candidate batch size")
     render.add_argument("--min-importance", type=float, default=minimum_importance())
+    render.add_argument("--stop-on-summary-error", action="store_true")
     render.add_argument("--daily", action=argparse.BooleanOptionalAction, default=True)
     render.set_defaults(func=command_render)
 
@@ -480,6 +592,8 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=True)
     refresh.add_argument("--fail-on-source-error", action="store_true")
     refresh.add_argument("--stop-on-summary-error", action="store_true")
+    refresh.add_argument("--max-attempts", type=int, default=1, help="retry only failed sources")
+    refresh.add_argument("--retry-delay-seconds", type=float, default=0.0)
     refresh.set_defaults(func=command_refresh)
 
     setup_env = sub.add_parser("setup-env")

@@ -30,6 +30,10 @@
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>NEWS_NETWORK_MODE</key>
+    <string>direct</string>
+    <key>UV_BIN</key>
+    <string>/opt/homebrew/bin/uv</string>
   </dict>
 
   <key>StandardOutPath</key>

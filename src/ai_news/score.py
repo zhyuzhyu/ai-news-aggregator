@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 from dateutil import parser as date_parser
 
@@ -8,6 +9,20 @@ from .models import NewsItem, Source
 
 
 MAX_BASE_SCORE = 5.0
+
+OFFICIAL_HOSTS = {
+    "anthropic.com",
+    "deepseek.com",
+    "openai.com",
+    "zhipuai.cn",
+}
+
+OFFICIAL_SOURCE_IDS = {
+    "anthropic-news",
+    "deepseek-news",
+    "openai-news",
+    "zhipu-news",
+}
 
 
 def keyword_score(item: NewsItem, include: list[str], exclude: list[str]) -> float:
@@ -68,11 +83,46 @@ def external_signal_score(item: NewsItem) -> float:
 
 
 def score_item(item: NewsItem, source: Source, include: list[str], exclude: list[str]) -> NewsItem:
+    item.metadata = dict(item.metadata)
+    item.metadata["source_priority"] = source.priority
+    item.metadata["verify_article_content"] = bool(source.config.get("verify_article_content", False))
     item.score = source.weight + recency_score(item) + external_signal_score(item) + keyword_score(item, include, exclude)
     return item
+
+
+def _host_matches(host: str, domains: set[str]) -> bool:
+    normalized = host.lower().split(":", 1)[0]
+    return any(normalized == domain or normalized.endswith(f".{domain}") for domain in domains)
+
+
+def source_priority(item: NewsItem) -> int:
+    configured = item.metadata.get("source_priority")
+    try:
+        if configured is not None:
+            return max(1, min(int(configured), 4))
+    except (TypeError, ValueError):
+        pass
+    if item.source_id in OFFICIAL_SOURCE_IDS or _host_matches(urlparse(item.url).netloc, OFFICIAL_HOSTS):
+        return 1
+    if item.source_id.startswith("hn-"):
+        return 2
+    if item.source_id.startswith("github-trending"):
+        return 3
+    return 4
 
 
 def ranking_score(item: NewsItem) -> float:
     importance = max(0.0, min(float(item.importance or 0), 5.0))
     base_score = max(0.0, min(float(item.score), MAX_BASE_SCORE))
     return importance + base_score
+
+
+def daily_rank_key(item: NewsItem) -> tuple:
+    importance = max(0.0, min(float(item.importance or 0), 5.0))
+    return (
+        importance,
+        ranking_score(item),
+        -source_priority(item),
+        float(item.score),
+        item.published_at or item.fetched_at,
+    )

@@ -45,6 +45,14 @@ def lookback_days() -> int:
     return int(os.getenv("NEWS_LOOKBACK_DAYS") or "3")
 
 
+def report_history_days() -> int:
+    return int(os.getenv("NEWS_REPORT_HISTORY_DAYS") or "90")
+
+
+def semantic_dedupe_days() -> int:
+    return int(os.getenv("NEWS_SEMANTIC_DEDUPE_DAYS") or "14")
+
+
 def daily_top_n() -> int:
     return int(os.getenv("NEWS_DAILY_TOP_N") or "10")
 
@@ -137,10 +145,11 @@ def load_sources(config_path: Path | None = None) -> tuple[dict[str, Any], list[
             url=url,
             enabled=bool(entry.get("enabled", True)),
             required=bool(entry.get("required", True)),
+            priority=max(1, min(int(entry.get("priority", 4)), 4)),
             weight=float(entry.get("weight", 1.0)),
             tags=list(entry.get("tags", [])),
             selectors=dict(entry.get("selectors", {})),
-            config={k: v for k, v in entry.items() if k not in {"id", "name", "type", "url", "enabled", "required", "weight", "tags", "selectors"}},
+            config={k: v for k, v in entry.items() if k not in {"id", "name", "type", "url", "enabled", "required", "priority", "weight", "tags", "selectors"}},
         )
         if source.enabled:
             sources.append(source)
@@ -171,6 +180,7 @@ def source_statuses(config_path: Path | None = None) -> list[dict[str, Any]]:
                 "name": str(entry["name"]),
                 "type": str(entry["type"]),
                 "url": expanded_url,
+                "priority": max(1, min(int(entry.get("priority", 4)), 4)),
                 "status": status,
                 "reason": reason,
             }

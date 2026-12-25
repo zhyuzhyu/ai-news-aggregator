@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh AI News on weekdays at 09:40 Asia/Shanghai
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:40:00 Asia/Shanghai
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -11,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from .models import NewsItem, Source, utcnow_iso
 from .normalize import stable_id, text_hash, title_key
-from .score import ranking_score
+from .score import daily_rank_key, ranking_score
 
 
 LOCAL_TZ = ZoneInfo("Asia/Shanghai")
@@ -64,6 +65,7 @@ STORY_NOISE_WORDS = {
 STORY_TERM_PATTERNS = {
     "agent": ("agent", "agents", "智能体", "代理"),
     "anthropic": ("anthropic", "claude"),
+    "apple": ("apple", "苹果"),
     "attack": (
         "attack",
         "attacked",
@@ -105,9 +107,32 @@ STORY_TERM_PATTERNS = {
     "open_weight": ("open weight", "open-weight", "open source", "open-source", "开源", "权重"),
     "openai": ("openai", "gpt"),
     "paper": ("paper", "论文"),
-    "restrict": ("restrict", "restriction", "restrictions", "ban", "bans", "限制", "管制"),
+    "restrict": (
+        "restrict", "restriction", "restrictions", "ban", "bans", "block", "blocks", "blocked",
+        "prohibit", "prohibited", "forbid", "forbids", "forbidden", "限制", "管制", "禁止", "阻止", "禁用", "封禁",
+    ),
+    "ai_research_restriction": (
+        "pretrain", "pre-train", "pretraining", "pre-training", "预训练",
+        "ai research", "ai 研究",
+    ),
     "robot": ("robot", "robotics", "机器人"),
     "security": ("security", "cyber", "安全", "漏洞", "攻防"),
+    "service_outage": (
+        "outage",
+        "outages",
+        "service outage",
+        "service disruption",
+        "service disruptions",
+        "service interruption",
+        "service interruptions",
+        "downtime",
+        "中断",
+        "服务中断",
+        "宕机",
+        "停服",
+        "服务故障",
+    ),
+    "siri": ("siri",),
 }
 
 STORY_OBJECT_TERMS = {
@@ -124,10 +149,12 @@ STORY_OBJECT_TERMS = {
     "paper",
     "robot",
     "security",
+    "siri",
 }
 
 STORY_ENTITY_TERMS = {
     "anthropic",
+    "apple",
     "google",
     "meta",
     "microsoft",
@@ -138,6 +165,74 @@ STORY_EVENT_TERMS = {
     "attack",
     "loss_control",
 }
+
+STORY_ENTITY_EVENT_TERMS = {
+    "service_outage",
+}
+STORY_POLICY_EVENT_TERMS = {
+    "ai_research_restriction",
+}
+
+STORY_RELEASE_PATTERNS = (
+    "release",
+    "released",
+    "launch",
+    "launched",
+    "announce",
+    "announced",
+    "introduce",
+    "introduced",
+    "now available",
+    "rolling out",
+    "rolls out",
+    "open to",
+    "发布",
+    "推出",
+    "上线",
+    "开放",
+    "面世",
+    "可用",
+)
+STORY_MODEL_RELEASE_HOURS = 72
+STORY_ENTITY_EVENT_HOURS = 72
+STORY_POLICY_EVENT_HOURS = 120
+STORY_MODEL_TOKEN_PATTERN = re.compile(r"[a-z][a-z0-9.]*|\d+(?:\.\d+)*")
+
+STORY_VERSIONED_MODEL_PATTERN = re.compile(
+    r"\b([a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*)[- ]+"
+    r"(?:(?:开源|更新|发布|推出|开放|上线)\s*)?"
+    r"(v\d+(?:\.\d+)+(?:-[a-z0-9]+)+)(?![a-z0-9_-]|\.\d)"
+)
+STORY_VERSIONED_RELEASE_PATTERNS = ("开源", "更新", "weights are out")
+STORY_LEXICAL_EVENT_HOURS = 48
+STORY_LEXICAL_WORD_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*")
+STORY_LEXICAL_CJK_PATTERN = re.compile(r"[一-鿿]+")
+STORY_LEXICAL_STOPWORDS = frozenset(
+    """
+    the a an and or but if then than so of in on at to for with from by as is are was were be been being
+    it its this that these those their there they we you he she his her has have had will would can could
+    should may might not no do does did into over after before about across under more most very just also
+    only up out off per via new now today latest first best major company companies user users use uses using
+    based build builds built make makes made get gets bring brings introduce introduces introducing introduced
+    release releases released launch launches launched announce announces announced unveil unveils unveiled
+    reveal reveals revealed report reports reported say says said according available availability general reach
+    reaches reached expand expands expanded expanding partnership partnerships partner partners update updates
+    updated support supports supported start starts started work works working help helps helped allow allows
+    allowed give gives given take takes taken show shows shown find finds found open opens opened source sources
+    project projects tool tools system systems service services platform platforms model models agent agents data
+    your yours our ours their theirs block blocks blocked blocking ban bans banned banning
+    halt halts halted halting stop stops stopped stopping prevent prevents prevented preventing
+    refuse refuses refused reject rejects rejected
+    ai llm llms github trending artificial intelligence hacker news hn show
+    """.split()
+)
+STORY_LEXICAL_CJK_GENERIC = (
+    "发布", "推出", "宣布", "公告", "正式", "全面", "可用", "上线", "更新", "扩大",
+    "合作", "接入", "支持", "开源", "项目", "工具", "系统", "服务", "平台", "模型",
+    "用户", "公司", "报道", "消息", "正在", "已经", "进行", "提供", "实现", "通过",
+    "使用", "面向", "全新", "首次", "全球", "行业", "产品", "功能", "版本", "开发者",
+    "研究", "报告", "数据", "一个", "目前", "今日", "最新",
+)
 
 
 def _pattern_key(value: str) -> str:
@@ -150,6 +245,11 @@ STORY_TERM_PATTERNS_NORMALIZED = {
     term: tuple(pattern for pattern in (_pattern_key(item) for item in patterns) if pattern)
     for term, patterns in STORY_TERM_PATTERNS.items()
 }
+STORY_ENTITY_LEXICAL_ALIASES = frozenset(
+    pattern.replace(" ", "")
+    for term in STORY_ENTITY_TERMS
+    for pattern in STORY_TERM_PATTERNS_NORMALIZED.get(term, ())
+)
 
 
 SCHEMA = """
@@ -210,6 +310,23 @@ CREATE TABLE IF NOT EXISTS daily_reports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_reports_date ON daily_reports(report_date);
+
+CREATE TABLE IF NOT EXISTS favorites (
+  item_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_favorites_created_at ON favorites(created_at);
+
+CREATE TABLE IF NOT EXISTS featured_items (
+  canonical_url TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL,
+  first_report_date TEXT NOT NULL,
+  last_report_date TEXT NOT NULL,
+  times_featured INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_featured_items_last_date ON featured_items(last_report_date);
 """
 
 
@@ -228,7 +345,26 @@ class Database:
     def init(self) -> None:
         self.conn.executescript(SCHEMA)
         self.migrate_daily_reports_unique_item()
+        self.backfill_featured_items()
         self.conn.commit()
+
+    def backfill_featured_items(self) -> None:
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO featured_items (
+              canonical_url, item_id, first_report_date, last_report_date, times_featured
+            )
+            SELECT
+              items.canonical_url,
+              MAX(items.id),
+              MIN(daily_reports.report_date),
+              MAX(daily_reports.report_date),
+              COUNT(DISTINCT daily_reports.report_date)
+            FROM daily_reports
+            JOIN items ON items.id = daily_reports.item_id
+            GROUP BY items.canonical_url
+            """
+        )
 
     def migrate_daily_reports_unique_item(self) -> None:
         row = self.conn.execute(
@@ -352,7 +488,12 @@ class Database:
                   title_hash=excluded.title_hash,
                   score=excluded.score,
                   tags_json=excluded.tags_json,
-                  metadata_json=excluded.metadata_json
+                  metadata_json=CASE
+                    WHEN json_type(items.metadata_json, '$.report_related_sources') = 'array'
+                    THEN json_set(excluded.metadata_json, '$.report_related_sources',
+                                  json_extract(items.metadata_json, '$.report_related_sources'))
+                    ELSE excluded.metadata_json
+                  END
                 """,
                 row,
             )
@@ -387,17 +528,26 @@ class Database:
         importance: float | None,
         tags: list[str] | None,
         is_ai_related: bool | None,
+        summary_prompt_version: int | None = None,
     ) -> None:
-        current = self.conn.execute("SELECT tags_json FROM items WHERE id = ?", (item_id,)).fetchone()
+        current = self.conn.execute(
+            "SELECT tags_json, metadata_json FROM items WHERE id = ?",
+            (item_id,),
+        ).fetchone()
         merged_tags = tags or []
+        metadata: dict = {}
         if current:
             for tag in json.loads(current["tags_json"] or "[]"):
                 if tag not in merged_tags:
                     merged_tags.append(tag)
+            metadata = json.loads(current["metadata_json"] or "{}")
+        if summary_prompt_version is not None:
+            metadata["summary_prompt_version"] = summary_prompt_version
         self.conn.execute(
             """
             UPDATE items
-            SET summary = ?, neutral_title = ?, importance = ?, tags_json = ?, is_ai_related = ?
+            SET summary = ?, neutral_title = ?, importance = ?, tags_json = ?,
+                metadata_json = ?, is_ai_related = ?
             WHERE id = ?
             """,
             (
@@ -405,7 +555,31 @@ class Database:
                 neutral_title,
                 importance,
                 json.dumps(merged_tags, ensure_ascii=False),
+                json.dumps(metadata, ensure_ascii=False),
                 None if is_ai_related is None else int(is_ai_related),
+                item_id,
+            ),
+        )
+        self.conn.commit()
+
+    def update_content_review(
+        self,
+        item_id: str,
+        content_text: str | None,
+        metadata: dict,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE items
+            SET content_text = COALESCE(?, content_text),
+                content_hash = COALESCE(?, content_hash),
+                metadata_json = ?
+            WHERE id = ?
+            """,
+            (
+                content_text,
+                text_hash(content_text),
+                json.dumps(metadata, ensure_ascii=False),
                 item_id,
             ),
         )
@@ -427,6 +601,61 @@ class Database:
         ).fetchall()
         return [row_to_item(row) for row in rows]
 
+    def item_by_id(self, item_id: str) -> NewsItem | None:
+        row = self.conn.execute(
+            "SELECT * FROM items WHERE id = ?",
+            (item_id,),
+        ).fetchone()
+        return row_to_item(row) if row else None
+
+    def favorite_ids(self, item_ids: Iterable[str] | None = None) -> set[str]:
+        ids = list(dict.fromkeys(item_ids)) if item_ids is not None else None
+        if ids is not None and not ids:
+            return set()
+        if ids is None:
+            rows = self.conn.execute("SELECT item_id FROM favorites").fetchall()
+        else:
+            placeholders = ", ".join("?" for _ in ids)
+            rows = self.conn.execute(
+                f"SELECT item_id FROM favorites WHERE item_id IN ({placeholders})",
+                ids,
+            ).fetchall()
+        return {str(row["item_id"]) for row in rows}
+
+    def favorite_count(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) AS count FROM favorites").fetchone()
+        return int(row["count"] if row else 0)
+
+    def set_favorite(self, item_id: str, favorite: bool) -> bool:
+        if self.item_by_id(item_id) is None:
+            raise KeyError(item_id)
+        if favorite:
+            self.conn.execute(
+                """
+                INSERT INTO favorites (item_id, created_at)
+                VALUES (?, ?)
+                ON CONFLICT(item_id) DO NOTHING
+                """,
+                (item_id, utcnow_iso()),
+            )
+        else:
+            self.conn.execute("DELETE FROM favorites WHERE item_id = ?", (item_id,))
+        self.conn.commit()
+        return favorite
+
+    def favorite_items(self, limit: int = 200) -> list[NewsItem]:
+        rows = self.conn.execute(
+            """
+            SELECT items.*
+            FROM favorites
+            JOIN items ON items.id = favorites.item_id
+            ORDER BY favorites.created_at DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [row_to_item(row) for row in rows]
+
     def report_items(self, report_date: str) -> list[NewsItem]:
         rows = self.conn.execute(
             """
@@ -440,7 +669,7 @@ class Database:
         ).fetchall()
         return [row_to_item(row) for row in rows]
 
-    def prior_report_items(self, report_date: str, days: int = 7) -> list[NewsItem]:
+    def prior_report_items(self, report_date: str, days: int = 90) -> list[NewsItem]:
         try:
             cutoff_date = (datetime.strptime(report_date, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
         except ValueError:
@@ -493,8 +722,16 @@ class Database:
         *,
         evaluated_only: bool = False,
         min_importance: float = 0.0,
+        history_days: int = 90,
+        semantic_dedupe_days: int = 14,
     ) -> list[NewsItem]:
         cutoff, upper_bound = report_window(report_date, lookback_days)
+        try:
+            history_start = (
+                datetime.strptime(report_date, "%Y-%m-%d") - timedelta(days=history_days)
+            ).strftime("%Y-%m-%d")
+        except ValueError:
+            history_start = ""
         rows = self.conn.execute(
             """
             SELECT *
@@ -510,17 +747,24 @@ class Database:
               )
               AND COALESCE(is_ai_related, 1) = 1
               AND id NOT IN (SELECT item_id FROM daily_reports WHERE report_date < ?)
+              AND canonical_url NOT IN (
+                SELECT canonical_url
+                FROM featured_items
+                WHERE last_report_date >= ? AND last_report_date < ?
+              )
             ORDER BY
               CASE WHEN importance IS NULL THEN 1 ELSE 0 END,
               (COALESCE(importance, 0) + MIN(MAX(score, 0), 5)) DESC,
               score DESC,
               COALESCE(published_at, fetched_at) DESC
             """,
-            (cutoff, upper_bound, cutoff, upper_bound, report_date),
+            (cutoff, upper_bound, cutoff, upper_bound, report_date, history_start, report_date),
         ).fetchall()
+        loaded = [row_to_item(row) for row in rows]
+        loaded = [item for item in loaded if item.metadata.get("content_status") != "rejected"]
         candidates = remove_story_duplicates(
-            [row_to_item(row) for row in rows],
-            self.prior_report_items(report_date),
+            loaded,
+            self.prior_report_items(report_date, days=min(history_days, semantic_dedupe_days)),
             debug_log_path=self.path.parent / "dedupe.log",
             report_date=report_date,
         )
@@ -534,15 +778,7 @@ class Database:
                 and bool(item.neutral_title)
                 and bool(item.summary)
             ]
-        candidates.sort(
-            key=lambda item: (
-                item.importance is not None,
-                ranking_score(item),
-                item.score,
-                item.published_at or item.fetched_at,
-            ),
-            reverse=True,
-        )
+        candidates.sort(key=daily_rank_key, reverse=True)
         return candidates
 
     def select_daily_items(
@@ -553,6 +789,8 @@ class Database:
         max_per_source: int = 3,
         replace: bool = False,
         min_importance: float = 3.0,
+        history_days: int = 90,
+        semantic_dedupe_days: int = 14,
     ) -> list[NewsItem]:
         existing = self.report_items(report_date)
         if existing and not replace:
@@ -562,6 +800,8 @@ class Database:
             lookback_days,
             evaluated_only=True,
             min_importance=min_importance,
+            history_days=history_days,
+            semantic_dedupe_days=semantic_dedupe_days,
         )
         items = diverse_top_items(candidates, limit, max_per_source)
         if len(items) < limit:
@@ -574,6 +814,31 @@ class Database:
 
     def save_daily_report(self, report_date: str, items: list[NewsItem]) -> None:
         now = utcnow_iso()
+        prior = self.conn.execute(
+            """
+            SELECT items.canonical_url, items.id
+            FROM daily_reports
+            JOIN items ON items.id = daily_reports.item_id
+            WHERE daily_reports.report_date = ?
+            """,
+            (report_date,),
+        ).fetchall()
+        featured_by_url = {row["canonical_url"]: row["id"] for row in prior}
+        featured_by_url.update((item.canonical_url, item.id) for item in items)
+        featured = list(featured_by_url.items())
+        self.conn.executemany(
+            """
+            INSERT INTO featured_items (
+              canonical_url, item_id, first_report_date, last_report_date, times_featured
+            )
+            VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(canonical_url) DO UPDATE SET
+              item_id=excluded.item_id,
+              last_report_date=excluded.last_report_date,
+              times_featured=featured_items.times_featured + 1
+            """,
+            [(url, item_id, report_date, report_date) for url, item_id in featured],
+        )
         self.conn.execute("DELETE FROM daily_reports WHERE report_date = ?", (report_date,))
         self.conn.executemany(
             """
@@ -584,15 +849,17 @@ class Database:
         )
         self.conn.commit()
 
-    def prune(self, days: int) -> int:
+    def prune(self, days: int, report_history_days: int = 90) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        report_cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        report_cutoff = (datetime.now() - timedelta(days=report_history_days)).strftime("%Y-%m-%d")
         self.conn.execute("DELETE FROM daily_reports WHERE report_date < ?", (report_cutoff,))
+        self.conn.execute("DELETE FROM featured_items WHERE last_report_date < ?", (report_cutoff,))
         cursor = self.conn.execute(
             """
             DELETE FROM items
             WHERE COALESCE(published_at, fetched_at) < ?
               AND id NOT IN (SELECT item_id FROM daily_reports)
+              AND id NOT IN (SELECT item_id FROM favorites)
             """,
             (cutoff,),
         )
@@ -719,9 +986,110 @@ def _story_terms(normalized: str, compact: str) -> set[str]:
     return terms
 
 
+def _model_release_keys(normalized: str) -> frozenset[str]:
+    tokens = STORY_MODEL_TOKEN_PATTERN.findall(normalized)
+    keys: set[str] = set()
+    for width in (3, 4):
+        for start in range(len(tokens) - width + 1):
+            candidate = tokens[start : start + width]
+            alpha_count = sum(bool(re.search(r"[a-z]", token)) for token in candidate)
+            number_count = sum(bool(re.match(r"\d", token)) for token in candidate)
+            if (
+                re.match(r"[a-z]", candidate[0])
+                and alpha_count >= 2
+                and 1 <= number_count <= 2
+            ):
+                keys.add(" ".join(candidate))
+    return frozenset(keys)
+
+
+def _has_release_term(normalized: str) -> bool:
+    for pattern in STORY_RELEASE_PATTERNS:
+        if re.search(r"[\u4e00-\u9fff]", pattern):
+            if pattern in normalized:
+                return True
+        elif re.search(rf"\b{re.escape(pattern)}\b", normalized):
+            return True
+    return False
+
+
+def _published_within_hours(left: NewsItem, right: NewsItem, hours: int) -> bool:
+    if not left.published_at or not right.published_at:
+        return False
+    try:
+        left_at = datetime.fromisoformat(left.published_at)
+        right_at = datetime.fromisoformat(right.published_at)
+    except ValueError:
+        return False
+    if left_at.tzinfo is None:
+        left_at = left_at.replace(tzinfo=timezone.utc)
+    if right_at.tzinfo is None:
+        right_at = right_at.replace(tzinfo=timezone.utc)
+    return abs((left_at - right_at).total_seconds()) <= hours * 3600
+
+
+def _simhash_from_grams(grams: set[str]) -> int:
+    if not grams:
+        return 0
+    vector = [0] * 64
+    for gram in grams:
+        digest = hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest()
+        value = int.from_bytes(digest, "big")
+        for bit in range(64):
+            vector[bit] += 1 if value & (1 << bit) else -1
+    result = 0
+    for bit, weight in enumerate(vector):
+        if weight >= 0:
+            result |= 1 << bit
+    return result
+
+
+@lru_cache(maxsize=4096)
+def _story_lexical_tokens(
+    item_id: str,
+    canonical_url: str,
+    title: str,
+    neutral_title: str,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    del item_id, canonical_url
+    title_words = STORY_LEXICAL_WORD_PATTERN.findall(title)
+    content_tokens = frozenset(
+        word.lower()
+        for word in title_words
+        if len(word) >= 2
+        and word.lower() not in STORY_LEXICAL_STOPWORDS
+        and word.lower() not in STORY_ENTITY_LEXICAL_ALIASES
+    )
+    lowercase_tokens = frozenset(
+        word.lower()
+        for word in title_words
+        if word.islower() and word.lower() in content_tokens
+    )
+    normalized = _normalized_story_text(" ".join(part for part in (neutral_title, title) if part))
+    cjk_tokens = set()
+    for chunk in STORY_LEXICAL_CJK_PATTERN.findall(normalized):
+        for index in range(max(0, len(chunk) - 2)):
+            gram = chunk[index : index + 3]
+            if not any(generic in gram for generic in STORY_LEXICAL_CJK_GENERIC):
+                cjk_tokens.add(gram)
+    return lowercase_tokens, content_tokens, frozenset(cjk_tokens)
+
+
+def story_lexical_tokens(
+    item: NewsItem,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    return _story_lexical_tokens(
+        item.id,
+        item.canonical_url,
+        item.title,
+        item.neutral_title or "",
+    )
+
+
 @lru_cache(maxsize=4096)
 def _story_signature(item_id: str, canonical_url: str, text_value: str) -> dict[str, object]:
     del item_id, canonical_url
+    raw_normalized = title_key(text_value)
     normalized = _normalized_story_text(text_value)
     compact = _story_compact_text(normalized)
     if len(compact) <= 2:
@@ -729,11 +1097,19 @@ def _story_signature(item_id: str, canonical_url: str, text_value: str) -> dict[
     else:
         grams = {compact[index : index + 2] for index in range(len(compact) - 1)}
     terms = _story_terms(normalized, compact)
+    release = _has_release_term(raw_normalized)
     return {
         "normalized": normalized,
         "compact": compact,
         "grams": grams,
         "terms": terms,
+        "model_release_keys": _model_release_keys(normalized),
+        "release": release,
+        "versioned_model_keys": frozenset(STORY_VERSIONED_MODEL_PATTERN.findall(text_value.lower())),
+        "versioned_release": release or any(
+            pattern in raw_normalized for pattern in STORY_VERSIONED_RELEASE_PATTERNS
+        ),
+        "simhash": _simhash_from_grams(grams),
     }
 
 
@@ -745,6 +1121,10 @@ def story_terms(item: NewsItem) -> set[str]:
     return story_signature(item)["terms"]
 
 
+def story_simhash(item: NewsItem) -> int:
+    return int(story_signature(item)["simhash"])
+
+
 def story_similarity(left: NewsItem, right: NewsItem) -> float:
     left_grams = story_grams(left)
     right_grams = story_grams(right)
@@ -754,24 +1134,87 @@ def story_similarity(left: NewsItem, right: NewsItem) -> float:
     return max(overlap / len(left_grams | right_grams), overlap / min(len(left_grams), len(right_grams)))
 
 
+def story_hash_similarity(left: NewsItem, right: NewsItem) -> float:
+    distance = (story_simhash(left) ^ story_simhash(right)).bit_count()
+    return 1.0 - distance / 64.0
+
+
 def same_story(left: NewsItem, right: NewsItem) -> bool:
     if left.id == right.id or left.canonical_url == right.canonical_url:
         return True
-    left_terms = story_terms(left)
-    right_terms = story_terms(right)
+    left_signature = story_signature(left)
+    right_signature = story_signature(right)
+    left_versions = left_signature["versioned_model_keys"]
+    right_versions = right_signature["versioned_model_keys"]
+    if (
+        left_versions
+        and right_versions
+        and left_signature["versioned_release"]
+        and right_signature["versioned_release"]
+    ):
+        # Exact model identifiers take precedence over fuzzy title fragments.
+        return bool(left_versions & right_versions) and _published_within_hours(
+            left, right, STORY_MODEL_RELEASE_HOURS
+        )
+    left_terms = left_signature["terms"]
+    right_terms = right_signature["terms"]
     shared_terms = left_terms & right_terms
     shared_object_terms = shared_terms & STORY_OBJECT_TERMS
     similarity = story_similarity(left, right)
+    shared_model_release_keys = (
+        left_signature["model_release_keys"] & right_signature["model_release_keys"]
+    )
+    if (
+        shared_model_release_keys
+        and left_signature["release"]
+        and right_signature["release"]
+        and _published_within_hours(left, right, STORY_MODEL_RELEASE_HOURS)
+    ):
+        return True
     if (
         shared_terms & STORY_ENTITY_TERMS
         and STORY_EVENT_TERMS.issubset(shared_terms)
     ):
         return True
+    if (
+        shared_terms & STORY_ENTITY_TERMS
+        and shared_terms & STORY_ENTITY_EVENT_TERMS
+        and _published_within_hours(left, right, STORY_ENTITY_EVENT_HOURS)
+    ):
+        return True
+    if (
+        shared_terms & STORY_ENTITY_TERMS
+        and "restrict" in shared_terms
+        and shared_terms & STORY_POLICY_EVENT_TERMS
+        and _published_within_hours(left, right, STORY_POLICY_EVENT_HOURS)
+    ):
+        return True
+    if (
+        shared_terms & STORY_ENTITY_TERMS
+        and _published_within_hours(left, right, STORY_LEXICAL_EVENT_HOURS)
+    ):
+        # General lexical fallback for same-day coverage of one breaking event.
+        # Character-bigram similarity undercounts paraphrases and place aliases,
+        # so use shared distinctive content words instead of a brittle threshold.
+        # Require a lowercase/shared content word plus another specific word, or
+        # two shared CJK trigrams.
+        left_lowercase, left_lexical, left_cjk = story_lexical_tokens(left)
+        right_lowercase, right_lexical, right_cjk = story_lexical_tokens(right)
+        shared_lexical = left_lexical & right_lexical
+        shared_common = (left_lowercase | right_lowercase) & shared_lexical
+        if (shared_common and len(shared_lexical) >= 2) or len(left_cjk & right_cjk) >= 2:
+            return True
     if similarity >= 0.62 and len(shared_terms) >= 2 and shared_object_terms:
         return True
     if similarity >= 0.46 and len(shared_terms) >= 3 and shared_object_terms:
         return True
     if similarity >= 0.35 and len(shared_terms) >= 4 and shared_object_terms:
+        return True
+    if (
+        story_hash_similarity(left, right) >= 0.88
+        and len(shared_terms) >= 2
+        and shared_object_terms
+    ):
         return True
     return False
 
@@ -781,6 +1224,7 @@ def remove_story_duplicates(
     already_shown: Iterable[NewsItem] = (),
     debug_log_path: Path | None = None,
     report_date: str | None = None,
+    duplicate_groups: list[list[str]] | None = None,
 ) -> list[NewsItem]:
     selected: list[NewsItem] = []
     seen = list(already_shown)
@@ -789,6 +1233,8 @@ def remove_story_duplicates(
     for item in items:
         duplicate = next((existing for existing in seen if same_story(item, existing)), None)
         if duplicate:
+            if duplicate_groups is not None:
+                duplicate_groups.append([duplicate.id, item.id])
             if debug_log_path and duplicate in seen[:historical_count]:
                 item_terms = story_terms(item)
                 duplicate_terms = story_terms(duplicate)
@@ -803,6 +1249,7 @@ def remove_story_duplicates(
                         "duplicate_title": duplicate.neutral_title or duplicate.title,
                         "duplicate_url": duplicate.url,
                         "similarity": round(story_similarity(item, duplicate), 4),
+                        "simhash_similarity": round(story_hash_similarity(item, duplicate), 4),
                         "shared_terms": sorted(item_terms & duplicate_terms),
                     }
                 )
@@ -815,6 +1262,19 @@ def remove_story_duplicates(
             for row in debug_rows:
                 handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
     return selected
+
+
+def deduplicate_local_events(
+    items: list[NewsItem],
+    already_shown: Iterable[NewsItem] = (),
+) -> tuple[list[NewsItem], list[list[str]]]:
+    duplicate_groups: list[list[str]] = []
+    unique = remove_story_duplicates(
+        items,
+        already_shown,
+        duplicate_groups=duplicate_groups,
+    )
+    return unique, duplicate_groups
 
 
 def diverse_top_items(all_items: list[NewsItem], limit: int, max_per_source: int = 3) -> list[NewsItem]:

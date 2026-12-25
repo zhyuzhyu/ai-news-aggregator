@@ -17,6 +17,7 @@ class Source:
     url: str
     enabled: bool = True
     required: bool = True
+    priority: int = 4
     weight: float = 1.0
     tags: list[str] = field(default_factory=list)
     selectors: dict[str, str] = field(default_factory=dict)

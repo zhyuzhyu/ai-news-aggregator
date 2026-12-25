@@ -1,0 +1,20 @@
+[Unit]
+Description=AI News website and favorites
+Requires=ai-news-web.socket
+After=ai-news-web.socket
+
+[Service]
+User=ai-news
+Group=ai-news
+WorkingDirectory=/opt/ai-news-aggregator
+Environment=NEWS_DATA_DIR=/var/lib/ai-news-aggregator/data
+Environment=NEWS_PUBLIC_DIR=/var/lib/ai-news-aggregator/public
+ExecStart=/var/lib/ai-news-aggregator/venv/bin/python /opt/ai-news-aggregator/ops/serve_unix.py
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/ai-news-aggregator/data /var/lib/ai-news-aggregator/public
+UMask=0077
