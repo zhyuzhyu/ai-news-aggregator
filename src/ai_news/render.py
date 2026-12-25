@@ -92,6 +92,30 @@ def display_related_sources(item: NewsItem) -> list[tuple[str, str]]:
     return links
 
 
+def search_text(item: NewsItem) -> str:
+    parts = [
+        item.title,
+        item.neutral_title or "",
+        item.summary or "",
+        item.raw_excerpt or "",
+        item.source_name,
+        " ".join(item.tags),
+    ]
+    return " ".join(part for part in parts if part)
+
+
+def build_search_entries(pages: dict[str, list[NewsItem]], days: list[str]) -> list[dict[str, object]]:
+    seen: set[str] = set()
+    entries: list[dict[str, object]] = []
+    for day in days:
+        for rank, item in enumerate(pages.get(day, []), start=1):
+            if item.id in seen:
+                continue
+            seen.add(item.id)
+            entries.append({"item": item, "report_date": day, "rank": rank})
+    return entries
+
+
 def render_site(
     items: list[NewsItem],
     public_dir: Path,
@@ -121,11 +145,16 @@ def render_site(
     env.filters["ranking_score"] = ranking_score
     env.filters["display_extra_meta"] = display_extra_meta
     env.filters["display_related_sources"] = display_related_sources
+    env.filters["search_text"] = search_text
 
     index_template = env.from_string(INDEX_TEMPLATE)
     day_template = env.from_string(DAY_TEMPLATE)
+    search_template = env.from_string(SEARCH_TEMPLATE)
     available_days = sorted(set(daily_pages or {}) | {report_day}, reverse=True)[:keep_days]
     history_days = history_entries(available_days, report_day)
+    page_items = {day: list(day_items) for day, day_items in (daily_pages or {}).items()}
+    page_items.setdefault(report_day, list(items))
+    search_entries = build_search_entries(page_items, available_days)
 
     html = day_template.render(
         day=report_day,
@@ -166,6 +195,17 @@ def render_site(
         asset_version=asset_version,
     )
     (public_dir / "index.html").write_text(html, encoding="utf-8")
+
+    html = search_template.render(
+        entries=search_entries,
+        search_days=len(available_days),
+        search_total=len(search_entries),
+        generated_at=now.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        favorite_ids=favorite_ids,
+        favorites_count=favorites_count,
+        asset_version=asset_version,
+    )
+    (public_dir / "search.html").write_text(html, encoding="utf-8")
 
     render_favorites_page(
         favorites,
@@ -276,6 +316,7 @@ INDEX_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
       <p>{{ report_date }} · Top {{ total_items }} · {{ source_count }} 个来源 · 生成于 {{ generated_at }}</p>
     </div>
     <nav class="topnav" aria-label="页面导航">
+      <a href="search.html">搜索</a>
       <a href="favorites.html">我的收藏 <span class="favorite-count" data-favorite-count>{{ favorites_count }}</span></a>
     </nav>
   </header>
@@ -292,7 +333,10 @@ INDEX_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
     <section class="section">
       <div class="section-title">
         <h2>今日 Top{{ total_items }}</h2>
-        <input class="tag-search" type="search" placeholder="搜索标签…" aria-label="搜索标签" title="按标签搜索，多个关键词用空格分隔" autocomplete="off" data-tag-search>
+        <form class="tag-search-form" action="search.html" method="get">
+          <input class="tag-search" type="search" name="q" placeholder="搜索 7 天内容…" aria-label="搜索标签" title="搜索最近 7 天日报的标题、摘要、标签和来源，多个关键词用空格分隔" autocomplete="off">
+          <button class="tag-search-button" type="submit">搜索</button>
+        </form>
       </div>
       <div class="news-list">
         {% for item in top_items %}
@@ -300,7 +344,6 @@ INDEX_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
         {% else %}
         <p class="empty">暂无内容。运行 <code>uv run ai-news refresh</code> 后刷新页面。</p>
         {% endfor %}
-        <p class="empty search-empty" data-search-empty hidden>没有匹配标签的文章。</p>
       </div>
     </section>
 
@@ -331,6 +374,7 @@ DAY_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
     </div>
     <nav class="topnav" aria-label="页面导航">
       <a href="../index.html">首页</a>
+      <a href="../search.html">搜索</a>
       <a href="../favorites.html">我的收藏 <span class="favorite-count" data-favorite-count>{{ favorites_count }}</span></a>
     </nav>
   </header>
@@ -346,7 +390,10 @@ DAY_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
     <section class="section">
       <div class="section-title">
         <h2>{{ day }} Top{{ items|length }}</h2>
-        <input class="tag-search" type="search" placeholder="搜索标签…" aria-label="搜索标签" title="按标签搜索，多个关键词用空格分隔" autocomplete="off" data-tag-search>
+        <form class="tag-search-form" action="../search.html" method="get">
+          <input class="tag-search" type="search" name="q" placeholder="搜索 7 天内容…" aria-label="搜索标签" title="搜索最近 7 天日报的标题、摘要、标签和来源，多个关键词用空格分隔" autocomplete="off">
+          <button class="tag-search-button" type="submit">搜索</button>
+        </form>
       </div>
       <div class="news-list">
         {% for item in items %}
@@ -379,7 +426,6 @@ DAY_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
           </div>
         </article>
         {% endfor %}
-        <p class="empty search-empty" data-search-empty hidden>没有匹配标签的文章。</p>
       </div>
     </section>
   </main>
@@ -409,13 +455,17 @@ FAVORITES_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
     </div>
     <nav class="topnav" aria-label="页面导航">
       <a href="index.html">返回日报</a>
+      <a href="search.html">搜索</a>
     </nav>
   </header>
   <main class="layout">
     <section class="section">
       <div class="section-title">
         <h2>以后慢慢读</h2>
-        <input class="tag-search" type="search" placeholder="搜索标签…" aria-label="搜索标签" title="按标签搜索，多个关键词用空格分隔" autocomplete="off" data-tag-search>
+        <form class="tag-search-form" action="search.html" method="get">
+          <input class="tag-search" type="search" name="q" placeholder="搜索 7 天内容…" aria-label="搜索标签" title="搜索最近 7 天日报的标题、摘要、标签和来源，多个关键词用空格分隔" autocomplete="off">
+          <button class="tag-search-button" type="submit">搜索</button>
+        </form>
       </div>
       <div class="news-list">
         {% for item in items %}
@@ -447,8 +497,82 @@ FAVORITES_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
           </div>
         </article>
         {% endfor %}
-        <p class="empty search-empty" data-search-empty hidden>没有匹配标签的文章。</p>
         <p class="empty" id="favorites-empty"{% if items %} hidden{% endif %}>还没有收藏。返回日报，点击文章右上角的“☆ 收藏”即可保存。</p>
+      </div>
+    </section>
+  </main>
+  <script src="assets/app.js?v={{ asset_version }}" defer></script>
+</body>
+</html>
+"""
+
+
+SEARCH_TEMPLATE = """{% macro favorite_button(item, favorite_ids) -%}
+<button class="favorite-toggle" type="button" data-item-id="{{ item.id }}" aria-pressed="{{ 'true' if item.id in favorite_ids else 'false' }}">{% if item.id in favorite_ids %}★ 已收藏{% else %}☆ 收藏{% endif %}</button>
+{%- endmacro %}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>搜索 · AI 资讯日报</title>
+  <link rel="stylesheet" href="assets/style.css?v={{ asset_version }}">
+</head>
+<body data-page="search">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1>搜索</h1>
+      <p>最近 {{ search_days }} 天 · <span data-search-count>{{ search_total }}</span> 篇文章 · 生成于 {{ generated_at }}</p>
+    </div>
+    <nav class="topnav" aria-label="页面导航">
+      <a href="index.html">返回日报</a>
+      <a href="favorites.html">我的收藏 <span class="favorite-count" data-favorite-count>{{ favorites_count }}</span></a>
+    </nav>
+  </header>
+  <main class="layout">
+    <section class="section">
+      <div class="section-title">
+        <h2>最近 {{ search_days }} 天文章</h2>
+        <form class="tag-search-form" action="search.html" method="get">
+          <input class="tag-search" type="search" name="q" placeholder="搜索标题、摘要、标签…" aria-label="搜索标签" title="搜索最近 7 天日报的标题、摘要、标签和来源，多个关键词用空格分隔" autocomplete="off" data-tag-search>
+          <button class="tag-search-button" type="submit">搜索</button>
+        </form>
+      </div>
+      <div class="news-list">
+        {% for entry in entries %}
+        <article class="news-item" data-item-id="{{ entry.item.id }}" data-report-date="{{ entry.report_date }}" data-search-text="{{ entry.item|search_text }} {{ entry.report_date }}">
+          <div class="item-main">
+            <div class="item-heading">
+              <a class="item-title" href="{{ entry.item|display_url }}" target="_blank" rel="noreferrer">{{ entry.item|display_title }}</a>
+              <div class="item-actions">{{ favorite_button(entry.item, favorite_ids) }}</div>
+            </div>
+            <div class="item-copy">
+            {% if entry.item.summary %}
+            <p class="summary">{{ entry.item.summary }}</p>
+            {% elif entry.item.raw_excerpt %}
+            <p class="summary">{{ entry.item.raw_excerpt[:260] }}</p>
+            {% endif %}
+            <div class="meta">
+              <span class="source">{{ entry.item.source_name }}</span>
+              <span class="report-date">{{ entry.report_date }} · 第 {{ entry.rank }} 条</span>
+              <span>{{ entry.item|display_time_label }}</span>
+              {% for value in entry.item|display_extra_meta %}<span>{{ value }}</span>{% endfor %}
+              <span>综合分 {{ "%.1f"|format(entry.item|ranking_score) }}/10</span>
+              {% if entry.item.importance is not none %}<span>重要性 {{ "%.1f"|format(entry.item.importance) }}/5</span>{% endif %}
+            </div>
+            {% if entry.item.tags %}
+            <div class="tags">
+              {% for tag in entry.item.tags %}<span class="tag">{{ tag }}</span>{% endfor %}
+            </div>
+            {% endif %}
+            </div>
+          </div>
+        </article>
+        {% else %}
+        <p class="empty">最近 {{ search_days }} 天没有可搜索的文章。</p>
+        {% endfor %}
+        <p class="empty search-empty" data-search-empty hidden>没有匹配标签的文章。</p>
       </div>
     </section>
   </main>
@@ -644,8 +768,14 @@ h1 {
   font-size: 14px;
 }
 
+.tag-search-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .tag-search {
-  width: min(240px, 46vw);
+  width: min(230px, 40vw);
   min-height: 34px;
   padding: 6px 11px;
   border: 1px solid var(--line);
@@ -654,6 +784,29 @@ h1 {
   color: var(--text);
   font: inherit;
   font-size: 13px;
+}
+
+.tag-search-button {
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tag-search-button:hover {
+  filter: brightness(0.95);
+}
+
+.tag-search-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .tag-search:focus {
@@ -785,6 +938,11 @@ h1 {
   margin: 0;
 }
 
+.meta .report-date {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .tags {
   display: flex;
   flex-wrap: wrap;
@@ -848,8 +1006,14 @@ code {
     flex-wrap: wrap;
   }
 
+  .tag-search-form {
+    width: 100%;
+  }
+
   .tag-search {
-    width: min(200px, 56vw);
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
   }
 
   .summary {
@@ -869,6 +1033,7 @@ APP_JS = r"""
   const countNodes = Array.from(document.querySelectorAll("[data-favorite-count]"));
   const searchInput = document.querySelector("[data-tag-search]");
   const searchEmpty = document.querySelector("[data-search-empty]");
+  const searchCountNodes = Array.from(document.querySelectorAll("[data-search-count]"));
 
   function updateButton(button, favorite) {
     button.setAttribute("aria-pressed", favorite ? "true" : "false");
@@ -882,6 +1047,13 @@ APP_JS = r"""
     });
   }
 
+  function updateSearchCount(count) {
+    const value = Number.isFinite(count) ? count : 0;
+    searchCountNodes.forEach((node) => {
+      node.textContent = String(value);
+    });
+  }
+
   function currentNewsItems() {
     return Array.from(document.querySelectorAll(".news-list .news-item"));
   }
@@ -890,14 +1062,30 @@ APP_JS = r"""
     return String(value || "").toLowerCase().replace(/\s+/g, "");
   }
 
+  function termMatchesSearch(term, haystack) {
+    if (!term) {
+      return true;
+    }
+    if (haystack.includes(term)) {
+      return true;
+    }
+    // Allow "kimi3.2" to match "Kimi K3.2": letters and version pieces can
+    // appear separately in the article text.
+    const pieces = term.match(/[a-z]+|\d+(?:\.\d+)*/g);
+    const hasAlpha = /[a-z]/.test(term);
+    const hasDigit = /\d/.test(term);
+    if (hasAlpha && hasDigit && pieces && pieces.length >= 2) {
+      return pieces.every((piece) => haystack.includes(piece));
+    }
+    return false;
+  }
+
   function itemMatchesSearch(item, terms) {
     if (!terms.length) {
       return true;
     }
-    const tags = Array.from(item.querySelectorAll(".tag")).map((node) =>
-      normalizeSearchText(node.textContent),
-    );
-    return terms.every((term) => tags.some((tag) => tag.includes(term)));
+    const text = normalizeSearchText(item.dataset.searchText || item.textContent || "");
+    return terms.every((term) => termMatchesSearch(term, text));
   }
 
   function updateEmptyState() {
@@ -918,9 +1106,11 @@ APP_JS = r"""
   function applySearch() {
     const query = searchInput ? searchInput.value.trim() : "";
     const terms = query.split(/\s+/).map(normalizeSearchText).filter(Boolean);
-    currentNewsItems().forEach((item) => {
+    const items = currentNewsItems();
+    items.forEach((item) => {
       item.hidden = !itemMatchesSearch(item, terms);
     });
+    updateSearchCount(items.filter((item) => !item.hidden).length);
     updateEmptyState();
   }
 
@@ -989,6 +1179,11 @@ APP_JS = r"""
   }
 
   if (searchInput) {
+    const params = new URLSearchParams(window.location.search);
+    const initialQuery = params.get("q");
+    if (initialQuery) {
+      searchInput.value = initialQuery;
+    }
     searchInput.addEventListener("input", applySearch);
     applySearch();
   }
